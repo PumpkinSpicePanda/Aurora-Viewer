@@ -213,6 +213,10 @@ pub struct PerfData {
     gpu: Option<[f32; GpuElement::ALL.len()]>,
     /// The same, refreshed with `fps`, for the numbers.
     gpu_shown: Option<[f32; GpuElement::ALL.len()]>,
+    /// Smoothed GPU time of the whole frame (ms), where the GPU times the
+    /// frame but no element (Apple GPUs), and the value shown.
+    gpu_frame: Option<f32>,
+    gpu_frame_shown: Option<f32>,
     cpu: [f32; CPU_PARTS],
     cpu_shown: [f32; CPU_PARTS],
     /// Time of the render thread on a frame (ms), smoothed, and the value
@@ -246,6 +250,8 @@ impl Default for PerfData {
             ui_ms: 0.0,
             gpu: None,
             gpu_shown: None,
+            gpu_frame: None,
+            gpu_frame_shown: None,
             cpu: [0.0; CPU_PARTS],
             cpu_shown: [0.0; CPU_PARTS],
             render_thread: 0.0,
@@ -263,6 +269,12 @@ impl PerfData {
     /// elements (ms), as last refreshed for reading.
     pub fn frame_parts(&self) -> ([f32; CPU_PARTS], Option<[f32; GpuElement::ALL.len()]>) {
         (self.cpu_shown, self.gpu_shown)
+    }
+
+    /// The whole frame's GPU time (ms) where the GPU times no element, as
+    /// last refreshed for reading.
+    pub fn gpu_frame_ms(&self) -> Option<f32> {
+        self.gpu_frame_shown
     }
 
     pub fn frame(&mut self, dt_ms: f32, net: NetStatsSnapshot, render: &RenderStats, scene: &SceneStats) {
@@ -291,6 +303,10 @@ impl PerfData {
             }
             (now, _) => now,
         };
+        self.gpu_frame = match (render.gpu_ms.filter(|_| render.gpu_elements.is_none()), self.gpu_frame) {
+            (Some(now), Some(avg)) => Some(avg + (now - avg) * k),
+            (now, _) => now,
+        };
         let target = graph_top(&self.frame_ms);
         self.graph_top = if target > self.graph_top {
             target
@@ -306,6 +322,7 @@ impl PerfData {
             self.last_fps_update = Instant::now();
             self.frames = frame_stats(&self.frame_ms);
             self.gpu_shown = self.gpu;
+            self.gpu_frame_shown = self.gpu_frame;
             self.cpu_shown = self.cpu;
             self.render_thread_shown = self.render_thread;
         }

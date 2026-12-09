@@ -209,7 +209,7 @@ fn tiles(p: &Palette, m: &Monitor, s: &Snapshot) -> Vec<Tile> {
     });
 
     // graphics card
-    let gpu = s.parts.gpu.map(|g| g.iter().sum::<f32>());
+    let gpu = s.parts.gpu_ms();
     let gpu_series = h.series(|pt| pt.gpu_ms.map(f64::from));
     let g = s.parts.gpu.unwrap_or_default();
     out.push(Tile {
@@ -219,7 +219,7 @@ fn tiles(p: &Palette, m: &Monitor, s: &Snapshot) -> Vec<Tile> {
         right: super::fps_text(s),
         value: gpu.map_or("–".into(), |v| aurora_i18n::number(f64::from(v), 1)),
         unit: tr!("monitor-unit-ms-frame").to_owned(),
-        sub: if gpu.is_some() {
+        sub: if s.parts.gpu.is_some() {
             tr!(
                 "monitor-tile-gpu-sub",
                 shadows = fmt::ms(f64::from(g[0])),
@@ -423,7 +423,7 @@ fn frame_card(ui: &mut egui::Ui, p: &Palette, s: &Snapshot) {
         let colors = draw::part_colors(p);
         let cpu = s.parts.cpu;
         let busy: f32 = cpu[..6].iter().sum();
-        let gpu_total = s.parts.gpu.map(|g| g.iter().sum::<f32>());
+        let gpu_total = s.parts.gpu_ms();
         let limit = if cpu[6] > s.frame_ms * 0.3 {
             tr!("monitor-limited-waiting")
         } else if gpu_total.is_some_and(|g| g > busy) {
@@ -474,7 +474,14 @@ fn frame_card(ui: &mut egui::Ui, p: &Palette, s: &Snapshot) {
                 );
             }
             None => {
-                draw::text(ui, tr!("ui-perf-gpu-rendering"), draw::BODY, p.ink);
+                ui.horizontal(|ui| {
+                    draw::text(ui, tr!("ui-perf-gpu-rendering"), draw::BODY, p.ink);
+                    if let Some(ms) = s.parts.gpu_frame {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            draw::text(ui, fmt::ms(f64::from(ms)), draw::BODY, p.muted);
+                        });
+                    }
+                });
                 draw::text(
                     ui,
                     tr!("ui-perf-per-item-details-unavailable-with-this-graphics-card"),

@@ -30,8 +30,19 @@ pub const HISTORY: usize = 120;
 pub struct FrameParts {
     pub cpu: [f32; 7],
     pub gpu: Option<[f32; aurora_render::GpuElement::ALL.len()]>,
+    /// The whole frame's GPU time (ms) where the GPU times no element
+    /// (Apple GPUs).
+    pub gpu_frame: Option<f32>,
     /// The render thread's time per frame (ms); None without one.
     pub render_thread: Option<f32>,
+}
+
+impl FrameParts {
+    /// The frame's GPU time (ms): its elements' sum, or the whole frame's
+    /// where the GPU times none.
+    pub fn gpu_ms(&self) -> Option<f32> {
+        self.gpu.map(|g| g.iter().sum()).or(self.gpu_frame)
+    }
 }
 
 /// The texture streamer (scene/textures.rs).
@@ -320,7 +331,7 @@ impl Point {
             cpu: s.cpu.as_ref().map(|c| c.process),
             media_cpu: media.map(|v| v as f32),
             machine: s.cpu.as_ref().and_then(|c| c.machine),
-            gpu_ms: s.parts.gpu.map(|g| g.iter().sum()),
+            gpu_ms: s.parts.gpu_ms(),
             ram: s.memory.map(|m| m.working_set as f64),
             vram: s.vram.usage.map(|v| v as f64),
             net_in: s.net.in_kbps,
@@ -369,6 +380,27 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gpu_time_is_the_elements_sum_or_the_whole_frames() {
+        let mut elements = [0.0; aurora_render::GpuElement::ALL.len()];
+        elements[0] = 2.0;
+        elements[3] = 5.5;
+        // the elements where the GPU times them, whatever the frame's own says
+        let timed = FrameParts {
+            gpu: Some(elements),
+            gpu_frame: Some(9.0),
+            ..Default::default()
+        };
+        assert_eq!(timed.gpu_ms(), Some(7.5));
+        // an Apple GPU: the frame's time alone
+        let whole = FrameParts {
+            gpu_frame: Some(12.0),
+            ..Default::default()
+        };
+        assert_eq!(whole.gpu_ms(), Some(12.0));
+        assert_eq!(FrameParts::default().gpu_ms(), None);
+    }
 
     #[test]
     fn the_history_keeps_a_minute() {
