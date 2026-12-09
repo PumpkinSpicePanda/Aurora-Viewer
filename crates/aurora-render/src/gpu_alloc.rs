@@ -244,8 +244,12 @@ pub fn scoped_apart<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> (T, b
 }
 
 /// [`scoped_apart`] for a caller that must refuse anything the device
-/// refused (shader_reload.rs): the first validation or memory error of
-/// this thread or of the workers it started, as text.
+/// refused (shader_reload.rs, a folded set of pipelines): the first
+/// validation, memory or internal error of this thread or of the workers it
+/// started, as text. An internal error is what a driver fails at without
+/// the call being wrong: a pipeline whose shader Metal's compiler gives up
+/// on comes back invalid that way, and drawing with it has the whole
+/// frame's commands refused.
 pub fn scoped_error<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> (T, Option<String>) {
     let (made, _, _, error) = scoped_full(device, make);
     (made, error)
@@ -254,6 +258,7 @@ pub fn scoped_error<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> (T, O
 fn scoped_full<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> (T, bool, bool, Option<String>) {
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let workers = Arc::new(WorkerRefusals::default());
     // the outer scope's back after `make`, a panic in it included (a
     // renderer start caught by `start_guarded`)
@@ -267,27 +272,39 @@ fn scoped_full<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> (T, bool, 
     let restore = Restore(ENCLOSING.with(|e| e.replace(Some(workers.clone()))));
     let made = make();
     drop(restore);
+    let internal = pollster::block_on(internal.pop());
     let invalid = pollster::block_on(invalid.pop());
     let oom = pollster::block_on(oom.pop());
-    let is_invalid = memory_refused(None, invalid.as_ref().map(ToString::to_string).as_deref());
     // said as outside a scope, refused or not
-    for e in oom.iter().chain(&invalid) {
+    for e in oom.iter().chain(&invalid).chain(&internal) {
         say(e);
     }
-    let error = oom
-        .iter()
-        .chain(&invalid)
-        .map(crate::main_thread::error_text)
-        .next()
-        .or_else(|| workers.error.lock().ok().and_then(|e| e.clone()));
+    let (oom, is_invalid, error) = caught(oom.as_ref(), invalid.as_ref(), internal.as_ref());
+    let error = error.or_else(|| workers.error.lock().ok().and_then(|e| e.clone()));
     let (oom, is_invalid) = (
-        oom.is_some() || workers.oom.load(Ordering::Relaxed),
+        oom || workers.oom.load(Ordering::Relaxed),
         is_invalid || workers.invalid.load(Ordering::Relaxed),
     );
     if oom || is_invalid {
         note_full();
     }
     (made, oom, is_invalid, error)
+}
+
+/// What the three scopes of [`scoped_apart`] caught: (the memory said so,
+/// an object came back invalid as one the memory refused does, the first
+/// error as text). An internal error is neither sign of the memory: it is
+/// in the text alone, for the callers that refuse whatever failed
+/// ([`scoped_error`]).
+fn caught(oom: Option<&wgpu::Error>, invalid: Option<&wgpu::Error>, internal: Option<&wgpu::Error>) -> (bool, bool, Option<String>) {
+    let is_invalid = memory_refused(None, invalid.map(ToString::to_string).as_deref());
+    let error = oom
+        .iter()
+        .chain(&invalid)
+        .chain(&internal)
+        .map(|e| crate::main_thread::error_text(e))
+        .next();
+    (oom.is_some(), is_invalid, error)
 }
 
 /// What the scopes of worker threads caught for the [`scoped_apart`] whose
@@ -978,6 +995,40 @@ mod tests {
         assert!(!backoff.ready(Instant::now()));
         queue.write_buffer(&buffer, 0, &[1; 4096]);
         assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
+    /// A pipeline Metal's compiler gave up on (an iPad Pro M5's words): an
+    /// internal error, which is no sign of the memory and yet a refusal for
+    /// whoever asks for the error.
+    #[test]
+    fn an_internal_error_is_an_error_and_no_sign_of_the_memory() {
+        let error = |description: &str| -> Box<dyn std::error::Error + Send + Sync> { description.into() };
+        let compiler = "Validation Error\n\nCaused by:\n  In Device::create_render_pipeline, label = 'opaque'\n    \
+                        Internal error in ShaderStages(VERTEX | FRAGMENT) shader: new_render_pipeline_state: NSError { code: 2, \
+                        localizedDescription: \"Compilation failed due to an interrupted connection: \
+                        XPC_ERROR_CONNECTION_INTERRUPTED. This error occurred after multiple retries.\" }";
+        let internal = wgpu::Error::Internal {
+            source: error(compiler),
+            description: compiler.to_owned(),
+        };
+        let (oom, invalid, text) = caught(None, None, Some(&internal));
+        assert!(!oom && !invalid);
+        assert!(text.is_some_and(|t| t.contains("label = 'opaque'")));
+        // nothing caught: nothing refused
+        assert_eq!(caught(None, None, None), (false, false, None));
+        // the memory's signs stay what they were, and come first in the text
+        let full = wgpu::Error::OutOfMemory { source: error("full") };
+        let gone = "Validation Error\n\nCaused by:\n  In Texture::create_view\n    Texture with 'hdr' label is invalid";
+        let invalid = wgpu::Error::Validation {
+            source: error(gone),
+            description: gone.to_owned(),
+        };
+        let (oom, is_invalid, text) = caught(Some(&full), Some(&invalid), Some(&internal));
+        assert!(oom && is_invalid);
+        assert!(text.is_some_and(|t| !t.contains("label = 'opaque'")));
+        let (oom, is_invalid, text) = caught(None, Some(&invalid), Some(&internal));
+        assert!(!oom && is_invalid);
+        assert!(text.is_some_and(|t| t.contains("'hdr'")));
     }
 
     #[test]
