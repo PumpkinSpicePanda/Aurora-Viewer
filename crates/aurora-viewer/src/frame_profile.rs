@@ -86,6 +86,8 @@ fn click_frame(frame: &[f32; LAPS], render: &RenderStats) -> String {
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map_or(("", 0.0), |(e, ms)| (e.key(), ms));
         line += &format!(" gpu={:.1} g_{top}={ms:.1}", g.iter().sum::<f32>());
+    } else if let Some(ms) = render.gpu_ms {
+        line += &format!(" gpu={ms:.1}");
     }
     line
 }
@@ -449,6 +451,10 @@ struct Period {
     /// g_weather in parts: shelter map, memories, wet ground, drops.
     gpu_weather: [f32; 6],
     gpu_frames: u32,
+    /// The frame's whole GPU time (`RenderStats::gpu_ms`), where the GPU
+    /// times no element (Apple GPUs: no timestamps inside the passes).
+    gpu_whole: f32,
+    gpu_whole_frames: u32,
     /// Parts of the shadows and depth GPU time (`ShadowStats::gpu_ms`).
     gpu_shadow: [f32; 5],
     gpu_shadow_frames: u32,
@@ -735,6 +741,9 @@ impl FrameProfile {
         if let Some(g) = render.gpu_elements {
             add(&mut p.gpu, &g);
             p.gpu_frames += 1;
+        } else if let Some(ms) = render.gpu_ms {
+            p.gpu_whole += ms;
+            p.gpu_whole_frames += 1;
         }
         if let Some(d) = render.gpu_depth {
             add(&mut p.gpu_depth, &d);
@@ -1059,7 +1068,13 @@ fn summary(p: &Period, elapsed: Duration) -> String {
     );
     out.push_str(&outside_text(p.outside_draws, p.outside_ms, p.outside_ms_max, n));
     let gpu_n = p.gpu_frames.max(1) as f32;
-    let _ = write!(out, " | gpu={:.2}", p.gpu.iter().sum::<f32>() / gpu_n);
+    // (the elements' sum, or the whole frame's time where the GPU times none)
+    let gpu = if p.gpu_frames > 0 {
+        p.gpu.iter().sum::<f32>() / gpu_n
+    } else {
+        p.gpu_whole / p.gpu_whole_frames.max(1) as f32
+    };
+    let _ = write!(out, " | gpu={gpu:.2}");
     for (el, ms) in GpuElement::ALL.iter().zip(p.gpu) {
         let _ = write!(out, " g_{}={:.3}", el.key(), ms / gpu_n);
     }
@@ -1260,6 +1275,49 @@ mod tests {
 
     /// What the blended faces draw and what a lit fragment may walk, and
     /// which of the compared paths drew the frames.
+    #[test]
+    fn summary_gives_the_whole_gpu_time_where_no_element_is_timed() {
+        let line = |render: &RenderStats| {
+            let mut p = FrameProfile::new(true);
+            let t = Instant::now();
+            let mut lines = Vec::new();
+            for i in 0..=50u64 {
+                p.lap_at(Lap::Sync, t + ms(i * 20));
+                lines.extend(p.end_frame_at(render, &SceneCounts::default(), &Parts::default(), t + ms(i * 20)));
+            }
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            lines.remove(0)
+        };
+        // an Apple GPU: the frame's time, no element
+        let whole = line(&RenderStats {
+            gpu_ms: Some(12.5),
+            ..Default::default()
+        });
+        assert!(whole.contains(" | gpu=12.50 g_"), "{whole}");
+        // the elements, where they are timed: their sum, as before
+        let mut elements = [0.0; GpuElement::ALL.len()];
+        elements[0] = 3.0;
+        elements[1] = 4.25;
+        let parts = line(&RenderStats {
+            gpu_ms: Some(9.0),
+            gpu_elements: Some(elements),
+            ..Default::default()
+        });
+        assert!(parts.contains(" | gpu=7.25 g_"), "{parts}");
+        // no GPU time at all
+        assert!(line(&RenderStats::default()).contains(" | gpu=0.00 g_"));
+        // a click's frame says it too
+        let frame = [0.0; LAPS];
+        let click = click_frame(
+            &frame,
+            &RenderStats {
+                gpu_ms: Some(12.5),
+                ..Default::default()
+            },
+        );
+        assert!(click.ends_with(" gpu=12.5"), "{click}");
+    }
+
     #[test]
     fn summary_counts_the_blended_faces_and_the_lights() {
         let mut p = FrameProfile::new(true);

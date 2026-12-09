@@ -17476,7 +17476,8 @@ What the inventory must show with these scenarios:
   - With `AURORA_PROFILE=1`, a `click frames:` line follows each click: the
     nine frames from the press on, separated by `|`, each with its time in
     ms, the main thread steps of 1 ms or more, the render thread (`rt=`)
-    and the GPU (`gpu=` and its largest element). A spike in the frame
+    and the GPU (`gpu=` and its largest element; the frame's whole GPU
+    time alone on an Apple GPU, which times no element). A spike in the frame
     graph at each click shows there with its side: a main thread step
     (`between=` is where the click runs again with its depth), the render
     thread or the GPU.
@@ -17638,7 +17639,11 @@ parts, against the scene without weather. `--scenes` picks some,
     frame, and `ui_vertices_max`, the largest number of vertices of a frame
     of the second: a peak of `r_tessellate` without a peak of vertices is
     not extra work;
-  - the GPU time per element (`g_*`). The marks placed inside a pass do not
+  - the GPU time per element (`g_*`), and `gpu`, their sum. On an Apple
+    GPU (Metal) the passes cannot be timed inside: every `g_*` stays at 0
+    and `gpu` is the whole frame's time, from the start of its first pass
+    to the end of its last, read once the GPU has finished the frame (a
+    frame in two or so is timed). The marks placed inside a pass do not
     wait for the end of the work of the draws that precede them: when the
     transparent faces are heavy, part of their lighting is counted in
     `g_post` (measured in demo: a share that changes from one second to the

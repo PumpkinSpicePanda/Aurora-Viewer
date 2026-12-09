@@ -1528,8 +1528,60 @@ struct Ssao {
     buffer: wgpu::Buffer,
 }
 
+/// The readback slots whose frames wait for the GPU to finish them before
+/// their timestamps are read ([`Settled`]).
+#[derive(Default)]
+struct SettledSlots {
+    /// Each slot's place in the order the frames were submitted (0: none
+    /// of its frames waits).
+    waiting: [u64; 3],
+    submitted: u64,
+}
+
+impl SettledSlots {
+    /// `slot`'s frame is submitted.
+    fn submitted(&mut self, slot: usize) {
+        self.submitted += 1;
+        self.waiting[slot] = self.submitted;
+    }
+
+    /// The slot of the oldest frame the GPU has finished.
+    fn finished_first(&self, finished: impl Fn(usize) -> bool) -> Option<usize> {
+        (0..self.waiting.len())
+            .filter(|&slot| self.waiting[slot] != 0 && finished(slot))
+            .min_by_key(|&slot| self.waiting[slot])
+    }
+
+    /// `slot`'s timestamps are read: its frame no longer waits.
+    fn read(&mut self, slot: usize) {
+        self.waiting[slot] = 0;
+    }
+}
+
+/// On Metal a frame's timestamps are read once the GPU has finished the
+/// frame, from a query set of the frame's own. Read in the frame's own
+/// commands, as the other systems do, the end of the last pass is not
+/// written yet: an Apple GPU samples a pass's end when its fragment stage
+/// ends, after the commands that follow it are taken, so the reading is the
+/// frame before's end, which comes before this frame's start. Measured on an
+/// M5: about 99 frames in 100 had no GPU time, and the few that passed for
+/// one were chance, which the frame pacing and the busy pause then followed.
+/// With one query set for every frame the next frame's passes also wrote
+/// over the values before they were read; with a set per readback slot,
+/// read after the frame, every reading holds.
+struct Settled {
+    /// Each readback slot's query set.
+    sets: [wgpu::QuerySet; 3],
+    /// Set once the GPU has finished the slot's frame.
+    finished: [Arc<AtomicBool>; 3],
+    slots: SettledSlots,
+}
+
 struct GpuTimer {
+    /// The set the frame's passes write: the one of the frame's readback
+    /// slot where the timestamps are read later (`settled`).
     query_set: wgpu::QuerySet,
+    settled: Option<Settled>,
     resolve: wgpu::Buffer,
     readback: Vec<(wgpu::Buffer, Arc<AtomicBool>, bool)>,
     next: usize,
@@ -1859,11 +1911,21 @@ const GPU_ELEMENTS: [&[(u32, u32)]; GpuElement::ALL.len()] = [
 ];
 
 impl GpuTimer {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> GpuTimer {
-        let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
-            label: Some("frame timer"),
-            ty: wgpu::QueryType::Timestamp,
-            count: GPU_TIMESTAMPS,
+    /// `settled`: the timestamps are read once the GPU has finished the
+    /// frame ([`Settled`]: Metal).
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, settled: bool) -> GpuTimer {
+        let set = || {
+            device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("frame timer"),
+                ty: wgpu::QueryType::Timestamp,
+                count: GPU_TIMESTAMPS,
+            })
+        };
+        let query_set = set();
+        let settled = settled.then(|| Settled {
+            sets: std::array::from_fn(|_| set()),
+            finished: Default::default(),
+            slots: SettledSlots::default(),
         });
         let resolve = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("timestamp resolve"),
@@ -1898,6 +1960,7 @@ impl GpuTimer {
             .collect();
         GpuTimer {
             query_set,
+            settled,
             resolve,
             readback,
             next: 0,
@@ -2028,10 +2091,70 @@ impl GpuTimer {
             let idx = (self.next + i) % self.readback.len();
             if !self.readback[idx].2 {
                 self.next = (idx + 1) % self.readback.len();
+                if let Some(settled) = &self.settled {
+                    self.query_set = settled.sets[idx].clone();
+                }
                 return Some(idx);
             }
         }
         None
+    }
+
+    /// Before the frame's passes, where the timestamps are read later
+    /// ([`Settled`]): those of the oldest frame the GPU has finished go to
+    /// its readback buffer. Returns that slot, which waits until these
+    /// commands are submitted (`submitted`): a frame given up before that
+    /// leaves it to the next one.
+    fn read_settled(&self, encoder: &mut wgpu::CommandEncoder) -> Option<usize> {
+        let settled = self.settled.as_ref()?;
+        let slot = settled
+            .slots
+            .finished_first(|slot| settled.finished[slot].load(Ordering::Acquire))?;
+        encoder.resolve_query_set(&settled.sets[slot], 0..GPU_TIMESTAMPS, &self.resolve, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback[slot].0, 0, GPU_TIMESTAMPS as u64 * 8);
+        Some(slot)
+    }
+
+    /// After the frame's last pass: its timestamps to `slot`'s readback
+    /// buffer, unless they are read later.
+    fn resolve(&self, encoder: &mut wgpu::CommandEncoder, slot: usize) {
+        if self.settled.is_none() {
+            encoder.resolve_query_set(&self.query_set, 0..GPU_TIMESTAMPS, &self.resolve, 0);
+            encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback[slot].0, 0, GPU_TIMESTAMPS as u64 * 8);
+        }
+    }
+
+    /// The frame's commands are submitted: `slot` is held until its
+    /// timestamps are harvested, and the readback buffer they were copied
+    /// to (the frame's own, or `read`'s where they are read later) is
+    /// mapped.
+    fn submitted(&mut self, queue: &wgpu::Queue, slot: Option<usize>, read: Option<usize>) {
+        if let Some(slot) = slot {
+            self.readback[slot].2 = true;
+        }
+        let map = match &mut self.settled {
+            Some(settled) => {
+                if let Some(read) = read {
+                    settled.slots.read(read);
+                    settled.finished[read].store(false, Ordering::Release);
+                }
+                if let Some(slot) = slot {
+                    settled.slots.submitted(slot);
+                    let finished = settled.finished[slot].clone();
+                    queue.on_submitted_work_done(move || finished.store(true, Ordering::Release));
+                }
+                read
+            }
+            None => slot,
+        };
+        if let Some(slot) = map {
+            let ready = self.readback[slot].1.clone();
+            self.readback[slot].0.map_async(wgpu::MapMode::Read, .., move |r| {
+                if r.is_ok() {
+                    ready.store(true, Ordering::Release);
+                }
+            });
+        }
     }
 }
 
@@ -6353,7 +6476,7 @@ impl Backend {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let timer = timestamps.then(|| GpuTimer::new(&device, &queue));
+        let timer = timestamps.then(|| GpuTimer::new(&device, &queue, adapter.get_info().backend == wgpu::Backend::Metal));
 
         let mut r = Backend {
             device,
@@ -15121,6 +15244,7 @@ impl Backend {
             );
         }
 
+        let timer_read = self.timer.as_ref().and_then(|t| t.read_settled(&mut encoder));
         let timer_slot = self.timer.as_mut().and_then(|t| t.slot());
         if let (Some(t), Some(slot)) = (&self.timer, timer_slot) {
             t.slot_pixels[slot].set(u64::from(world_size.0) * u64::from(world_size.1));
@@ -19422,8 +19546,7 @@ impl Backend {
             calls.set(calls.get() + 2);
         }
         if let (Some(t), Some(slot)) = (&self.timer, timer_slot) {
-            encoder.resolve_query_set(&t.query_set, 0..GPU_TIMESTAMPS, &t.resolve, 0);
-            encoder.copy_buffer_to_buffer(&t.resolve, 0, &t.readback[slot].0, 0, GPU_TIMESTAMPS as u64 * 8);
+            t.resolve(&mut encoder, slot);
         }
         // ---- egui: the rest of the interface, over the HUD attachments
         if let Some(ui) = &mut ui {
@@ -19708,14 +19831,8 @@ impl Backend {
         // a film frame's copy is submitted: its mapping can begin
         self.film_reads.map();
 
-        if let (Some(t), Some(slot)) = (&mut self.timer, timer_slot) {
-            let ready = t.readback[slot].1.clone();
-            t.readback[slot].2 = true;
-            t.readback[slot].0.map_async(wgpu::MapMode::Read, .., move |r| {
-                if r.is_ok() {
-                    ready.store(true, Ordering::Release);
-                }
-            });
+        if let Some(t) = &mut self.timer {
+            t.submitted(&self.queue, timer_slot, timer_read);
         }
         if let Some(order) = &self.targets.blend_exact {
             order.after_submit();
@@ -20770,6 +20887,157 @@ mod tests {
         let (a, b) = (at(range.0), at(range.1));
         assert!(a < b, "range {range:?} runs backwards");
         a..b
+    }
+
+    #[test]
+    fn a_frames_timestamps_are_read_once_after_the_gpu_finished_it_oldest_first() {
+        let mut slots = SettledSlots::default();
+        let none = |_: usize| false;
+        let all = |_: usize| true;
+        // nothing submitted: nothing to read, whatever the flags say
+        assert_eq!(slots.finished_first(all), None);
+        slots.submitted(2);
+        slots.submitted(0);
+        // submitted, not finished: they wait
+        assert_eq!(slots.finished_first(none), None);
+        // the newer one finished first (a flag seen early): it is read, the
+        // older one still waits
+        assert_eq!(slots.finished_first(|slot| slot == 0), Some(0));
+        // both finished: the oldest first, and again until it is read (a
+        // frame given up before its commands were submitted)
+        assert_eq!(slots.finished_first(all), Some(2));
+        assert_eq!(slots.finished_first(all), Some(2));
+        slots.read(2);
+        assert_eq!(slots.finished_first(all), Some(0));
+        slots.read(0);
+        assert_eq!(slots.finished_first(all), None);
+        // a slot used again waits again, behind the one submitted before it
+        slots.submitted(1);
+        slots.submitted(2);
+        assert_eq!(slots.finished_first(all), Some(1));
+    }
+
+    /// Frames of two passes, the first and the last timed as the renderer's
+    /// are: with the timestamps read once the GPU has finished each frame,
+    /// every frame harvested has a GPU time. (Read in the frame's own
+    /// commands, an Apple GPU gives almost none: `Settled`.)
+    #[test]
+    fn timestamps_read_after_the_frame_give_every_frame_a_gpu_time_gpu() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            eprintln!("skipped: no timestamp queries");
+            return;
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TIMESTAMP_QUERY,
+            ..Default::default()
+        }))
+        .expect("device");
+        let target = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("timed target"),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        // (each pass draws: an Apple GPU does not sample the end of a pass
+        // that only clears)
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("timed triangle"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                    return vec4<f32>(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
+                }
+                @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+                    .into(),
+            ),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("timed triangle"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mut timer = GpuTimer::new(&device, &queue, true);
+        let (mut timed, mut harvested) = (0, 0);
+        for _ in 0..24 {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let read = timer.read_settled(&mut encoder);
+            let slot = timer.slot();
+            for (begin, end) in [(Some(0), None), (None, Some(1))] {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("timed pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: slot.map(|_| wgpu::RenderPassTimestampWrites {
+                        query_set: &timer.query_set,
+                        beginning_of_pass_write_index: begin,
+                        end_of_pass_write_index: end,
+                    }),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.draw(0..3, 0..1);
+            }
+            if let Some(slot) = slot {
+                timer.resolve(&mut encoder, slot);
+                timed += 1;
+            }
+            queue.submit([encoder.finish()]);
+            timer.submitted(&queue, slot, read);
+            device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            let before = timer.readback.iter().filter(|r| r.2).count();
+            timer.last_ms = None;
+            timer.harvest();
+            let read_back = before - timer.readback.iter().filter(|r| r.2).count();
+            if read_back > 0 {
+                harvested += read_back;
+                let ms = timer
+                    .last_ms
+                    .expect("a frame read after the GPU finished it has its end after its start");
+                assert!(ms > 0.0 && ms < 1000.0, "{ms} ms for two clears");
+            }
+        }
+        // (a slot is held from its frame until its harvest, two frames on)
+        assert!(timed >= 12, "{timed} frames timed of 24");
+        assert!(harvested >= timed - 3, "{harvested} of {timed} timed frames harvested");
     }
 
     #[test]
