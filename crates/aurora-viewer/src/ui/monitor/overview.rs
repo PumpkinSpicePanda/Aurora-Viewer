@@ -415,6 +415,33 @@ fn tile(ui: &mut egui::Ui, p: &Palette, m: &mut Monitor, t: &Tile, width: f32) {
     }
 }
 
+/// What holds a frame back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    Gpu,
+    Waiting,
+    Cpu,
+}
+
+/// From this share of the frame, the graphics card's time is the frame.
+const GPU_FILLS_FRAME: f32 = 0.85;
+
+/// What holds a frame of `frame_ms` back, from the processor's time at work
+/// (`busy`), its time `waiting`, and the graphics card's time. A processor
+/// that waits while the graphics card's time fills the frame waits for the
+/// card, not for the vertical sync or the frame limit.
+fn limit(frame_ms: f32, busy: f32, waiting: f32, gpu: Option<f32>) -> Limit {
+    if gpu.is_some_and(|g| g >= frame_ms * GPU_FILLS_FRAME) {
+        Limit::Gpu
+    } else if waiting > frame_ms * 0.3 {
+        Limit::Waiting
+    } else if gpu.is_some_and(|g| g > busy) {
+        Limit::Gpu
+    } else {
+        Limit::Cpu
+    }
+}
+
 /// Where the time of a frame goes, on the processor and on the graphics
 /// card, with the compact view's parts and colours.
 fn frame_card(ui: &mut egui::Ui, p: &Palette, s: &Snapshot) {
@@ -424,12 +451,10 @@ fn frame_card(ui: &mut egui::Ui, p: &Palette, s: &Snapshot) {
         let cpu = s.parts.cpu;
         let busy: f32 = cpu[..6].iter().sum();
         let gpu_total = s.parts.gpu_ms();
-        let limit = if cpu[6] > s.frame_ms * 0.3 {
-            tr!("monitor-limited-waiting")
-        } else if gpu_total.is_some_and(|g| g > busy) {
-            tr!("monitor-limited-gpu")
-        } else {
-            tr!("monitor-limited-cpu")
+        let limit = match limit(s.frame_ms, busy, cpu[6], gpu_total) {
+            Limit::Gpu => tr!("monitor-limited-gpu"),
+            Limit::Waiting => tr!("monitor-limited-waiting"),
+            Limit::Cpu => tr!("monitor-limited-cpu"),
         };
         let thread = s.parts.render_thread.map_or(String::new(), |ms| {
             format!(" · {}", tr!("monitor-render-thread", ms = fmt::ms(f64::from(ms))))
@@ -585,4 +610,23 @@ fn top_card(ui: &mut egui::Ui, p: &Palette, m: &mut Monitor, s: &Snapshot) {
         ui.add_space(6.0);
         draw::text(ui, tr!("monitor-top-hint"), draw::SMALL, p.muted_dim);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_the_graphics_card_fills_is_limited_by_it_though_the_processor_waits() {
+        // a crowd on a Mac: 46.3 ms a frame, 39.0 of them waiting, 45.6 on the card
+        assert_eq!(limit(46.3, 7.3, 39.0, Some(45.6)), Limit::Gpu);
+        // the same wait under a frame limit: the card is done long before
+        assert_eq!(limit(16.7, 3.0, 11.0, Some(4.0)), Limit::Waiting);
+        // no time from the card: the wait is all there is to go by
+        assert_eq!(limit(46.3, 7.3, 39.0, None), Limit::Waiting);
+        // no wait to speak of: the longer of the two
+        assert_eq!(limit(20.0, 9.0, 1.0, Some(12.0)), Limit::Gpu);
+        assert_eq!(limit(20.0, 17.0, 1.0, Some(6.0)), Limit::Cpu);
+        assert_eq!(limit(20.0, 17.0, 1.0, None), Limit::Cpu);
+    }
 }
